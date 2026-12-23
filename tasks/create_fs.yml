@@ -29,14 +29,6 @@
     - not lv.create|bool
     - lv.filesystem != "swap"
 
-- name: Disable SWAP when resizing it
-  ansible.builtin.command: swapoff -a
-  changed_when: false
-  when:
-    - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem == "swap"
-
 - name: Create_fs | creating new filesystem on new LVM logical volume(s)
   community.general.filesystem:
     fstype: "{{ lv.filesystem }}"
@@ -55,18 +47,27 @@
     - lv.filesystem != 'swap'
     - lv.filesystem != 'xfs'
 
-- name: Mkswap with new space
-  ansible.builtin.command: "mkswap /dev/mapper/{{ vg.vgname }}-swap"
-  changed_when: false
+# Only for a new or resized volume. The UUID is kept: /etc/fstab may use it
+- name: Create_fs | creating or resizing the swap
+  ansible.builtin.shell: |
+    type=$(blkid -p -s TYPE -o value "$DEV")
+    [ "$type" != swap ] || [ "$RESIZED" = yes ] || exit 0
+    uuid=$(blkid -p -s UUID -o value "$DEV")
+    if grep -q "^$(readlink -f "$DEV") " /proc/swaps; then swapoff "$DEV" || exit 1; fi
+    if [ "$type" = swap ] && [ -n "$uuid" ]; then mkswap -U "$uuid" "$DEV"; else mkswap "$DEV"; fi || exit 1
+    swapon "$DEV" && echo done
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+    RESIZED: "{{ 'yes' if lvchanged is changed else 'no' }}"
+  become: true
+  register: __lvm_swap
+  changed_when: "'done' in __lvm_swap.stdout"
   when:
-    - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem == "swap"
-
-- name: Enable SWAP when resizing it
-  ansible.builtin.command: swapon -a
-  changed_when: false
-  when:
+    - vg.create is defined
+    - vg.create|bool
+    - lv is defined
+    - lv != 'None'
+    - lv.create is defined
     - lv.create|bool
     - lv.filesystem is defined
     - lv.filesystem == "swap"
