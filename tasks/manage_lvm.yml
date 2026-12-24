@@ -5,6 +5,33 @@
   loop_control:
     loop_var: vg
 
+- name: Manage_lvm | disable the swap of the volumes to remove
+  ansible.builtin.shell: |
+    grep -q "^$(readlink -f "$DEV") " /proc/swaps || exit 0
+    swapoff "$DEV" && echo done
+  environment:
+    DEV: "/dev/{{ item.0.vgname }}/{{ item.1.lvname }}"
+  become: true
+  register: __lvm_swapoff
+  changed_when: "'done' in __lvm_swapoff.stdout"
+  loop: "{{ lvm_groups | subelements('lvnames', {'skip_missing': true}) }}"
+  when: &remove_swap
+    - item.1 is defined
+    - item.1 != 'None'
+    - item.1.create is defined
+    - not item.1.create|bool
+    - item.1.filesystem | default('') == 'swap'
+
+- name: Manage_lvm | remove the swap of these volumes from fstab
+  ansible.posix.mount:
+    path: none
+    src: "/dev/{{ item.0.vgname }}/{{ item.1.lvname }}"
+    fstype: swap
+    state: absent
+  become: true
+  loop: "{{ lvm_groups | subelements('lvnames', {'skip_missing': true}) }}"
+  when: *remove_swap
+
 - name: Manage_lvm | Removing LVM logical volume(s)
   community.general.lvol:
     vg: "{{ item.0.vgname }}"

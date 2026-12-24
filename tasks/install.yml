@@ -11,10 +11,10 @@
 - name: Detect the new size of the disks
   when: manage_lvm|bool
   block:
-    # Only the disks declared in lvm_groups. A partition has no "device" folder: it is skipped
+    # Only the disks declared in lvm_groups. A partition or an NVMe disk has no "rescan" file: it is skipped
     - name: Check which disks can be rescanned
       ansible.builtin.stat:
-        path: "/sys/class/block/{{ item | basename }}/device"
+        path: "/sys/class/block/{{ item | basename }}/device/rescan"
       register: __lvm_disks
       loop: "{{ lvm_groups | map(attribute='disks', default=[]) | flatten | unique }}"
 

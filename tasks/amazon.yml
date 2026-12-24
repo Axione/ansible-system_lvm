@@ -2,7 +2,7 @@
 - name: Amazon | check for nvme devices
   ansible.builtin.shell: |
     set -o pipefail
-    cat /proc/partitions | awk '{print $4}' | grep -q nvme. ; echo $?
+    awk '{print $4}' /proc/partitions | grep nvme. > /dev/null ; echo $?
   args:
     executable: /bin/bash
   register: blkdev_nvme
@@ -11,7 +11,7 @@
 - name: Amazon | check for amazon ebs devices
   ansible.builtin.shell: |
     set -o pipefail
-    lsblk -O -J | grep -qi "amazon elastic block store" ; echo $?
+    lsblk -O -J | grep -i "amazon elastic block store" > /dev/null ; echo $?
   register: blkdev_awsebs
   changed_when: false
   args:
@@ -73,3 +73,7 @@
         mode: '0755'
       register: udev_rule
       notify: Reload and trigger udev rules
+
+    # The next tasks need the names created by this rule
+    - name: Amazon | apply the udev rule now
+      ansible.builtin.meta: flush_handlers

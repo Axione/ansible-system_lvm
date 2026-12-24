@@ -47,13 +47,24 @@
     - lv.filesystem != 'swap'
     - lv.filesystem != 'xfs'
 
-# Only for a new or resized volume. The UUID is kept: /etc/fstab may use it
+# Formats only a new or resized volume. The UUID is kept: /etc/fstab may use it
 - name: Create_fs | creating or resizing the swap
   ansible.builtin.shell: |
     type=$(blkid -p -s TYPE -o value "$DEV")
-    [ "$type" != swap ] || [ "$RESIZED" = yes ] || exit 0
+    active() { grep -q "^$(readlink -f "$DEV") " /proc/swaps; }
+    case "$type" in
+      "") ;;
+      swap)
+        if [ "$RESIZED" != yes ]; then
+          active || { swapon "$DEV" && echo done; }
+          exit
+        fi ;;
+      *)
+        echo "$DEV already contains $type: it is not formatted as swap" >&2
+        exit 1 ;;
+    esac
     uuid=$(blkid -p -s UUID -o value "$DEV")
-    if grep -q "^$(readlink -f "$DEV") " /proc/swaps; then swapoff "$DEV" || exit 1; fi
+    if active; then swapoff "$DEV" || exit 1; fi
     if [ "$type" = swap ] && [ -n "$uuid" ]; then mkswap -U "$uuid" "$DEV"; else mkswap "$DEV"; fi || exit 1
     swapon "$DEV" && echo done
   environment:
@@ -71,6 +82,30 @@
     - lv.create|bool
     - lv.filesystem is defined
     - lv.filesystem == "swap"
+
+- name: Create_fs | check if the swap is in fstab
+  ansible.builtin.shell: |
+    for source in $(findmnt --fstab --noheadings --evaluate --types swap --output SOURCE); do
+      [ "$(readlink -f "$source")" != "$(readlink -f "$DEV")" ] || echo present
+    done
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+  become: true
+  register: __lvm_swap_fstab
+  changed_when: false
+  when: __lvm_swap is not skipped
+
+- name: Create_fs | enable the swap at boot
+  ansible.posix.mount:
+    path: none
+    src: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+    fstype: swap
+    opts: "{{ lv.mopts | default('defaults', true) }}"
+    state: present
+  become: true
+  when:
+    - __lvm_swap is not skipped
+    - "'present' not in __lvm_swap_fstab.stdout"
 
 - name: Create_fs | creating new xfs filesystem on new LVM logical volume(s)
   community.general.filesystem:
@@ -94,7 +129,7 @@
     src: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
     fstype: "{{ lv.filesystem }}"
     state: mounted
-    opts: "{{ lv.mopts | default('defaults') }}"
+    opts: "{{ lv.mopts | default('defaults', true) }}"
   become: true
   when:
     - vg.create is defined
@@ -119,4 +154,6 @@
     - lv.create|bool
     - lv.filesystem is defined
     - lv.filesystem == 'xfs'
+    # xfs can only be resized when it is mounted
+    - lv.mount | default(false) | bool
     - lvchanged.changed
