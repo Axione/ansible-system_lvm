@@ -5,6 +5,7 @@
     pvs: "{{ vg.disks | join(',') }}"
     state: present
   become: true
+  register: __lvm_vg
   when:
     - vg.create is defined
     - vg.create|bool

@@ -1,4 +1,13 @@
 ---
+# The extension of a disk must not depend on the repositories
+- name: DEBIAN | check if the packages are installed
+  ansible.builtin.command: >-
+    dpkg-query --show lvm2 scsitools xfsprogs {{ 'cloud-guest-utils' if lvm_grow_partitions | bool else '' }}
+  register: __lvm_packages
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: DEBIAN | Updating Apt Cache
   ansible.builtin.apt:
     update_cache: true
@@ -8,6 +17,7 @@
   retries: 12
   delay: 10
   until: __pkg_result is success
+  when: __lvm_packages.rc != 0
 
 - name: DEBIAN | installing pre-reqs
   ansible.builtin.apt:

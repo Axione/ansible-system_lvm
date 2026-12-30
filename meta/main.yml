@@ -2,7 +2,7 @@
 galaxy_info:
   author: lotusnoir
   role_name: system_lvm
-  description: "Configure lvm"
+  description: "Creates and extends LVM volumes: finds the disks and the partitions by itself (BIOS or EFI), grows them when the disk has been extended, formats and mounts the volumes, and can move a directory such as /var to its own volume."
   license: "Apache License, Version 2.0"
   min_ansible_version: "2.8"
 

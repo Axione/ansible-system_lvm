@@ -1,0 +1,145 @@
+---
+# Last step of the role. Nothing is mounted over a directory in use: its services would go on writing in the hidden one. The volume is
+# filled just before the restart, which mounts it
+- name: Migrate | directories which are not moved
+  ansible.builtin.debug:
+    msg: "{{ item.mntp }} is in use: it is only moved to {{ item.dev }} with lvm_migrate_reboot: true, which restarts the host"
+  loop: "{{ __lvm_migrations }}"
+  loop_control:
+    label: "{{ item.mntp }}"
+  when: not lvm_migrate_reboot | bool
+
+- name: Migrate | move the directories to their volumes
+  when: lvm_migrate_reboot | bool
+  block:
+    - name: Migrate | check that the host can be restarted
+      ansible.builtin.assert:
+        that: ansible_connection | default('') != 'local'
+        fail_msg: "The host cannot be restarted from itself: run the playbook from another one"
+        quiet: true
+
+    # The tag means that the content of the volume is only a copy: after an interruption, it is done again
+    - name: Migrate | copy the directories
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export LC_ALL=C
+        tmp=$(mktemp -d /run/ansible_lvm.XXXXXX)
+        trap 'umount "$tmp" 2>/dev/null || true; rmdir "$tmp"' EXIT
+        # The options are tried: a refused one would stop the next start of the host
+        mount --types "$FS" --options "$OPTS" "$DEV" "$tmp"
+        umount "$tmp"
+        mount "$DEV" "$tmp"
+        # The volume may have been extended after a copy which was too large for it
+        [ "$FS" != xfs ] || xfs_growfs "$tmp" >/dev/null
+
+        content() { find "$tmp" -mindepth 1 -maxdepth 1 ! -name lost+found "$@"; }
+        if [ -n "$(content -print -quit)" ]; then
+          if ! lvs --noheadings --options lv_tags "$DEV" | tr ', ' '\n\n' | grep -qx ansible_migration; then
+            echo "$MOUNT and $DEV both contain files: empty one of them, or remove 'migrate' to use the content of the volume" >&2
+            exit 1
+          fi
+          content -exec rm -rf --one-file-system {} +
+        fi
+        lvchange --addtag ansible_migration "$DEV" >/dev/null
+
+        if [ "$STATE" = tmpfs ]; then
+          chown --reference="$MOUNT" "$tmp"
+          chmod --reference="$MOUNT" "$tmp"
+          chcon --reference="$MOUNT" "$tmp" 2>/dev/null || true
+        else
+          needed=$(du --summarize --one-file-system --block-size=1K "$MOUNT" 2>/dev/null | cut -f1 || true)
+          free=$(df --portability --block-size=1K "$tmp" | awk 'NR == 2 {print $4}')
+          if [ "$needed" -ge "$free" ]; then
+            echo "$DEV is too small: $MOUNT uses $((needed / 1024)) MiB, $((free / 1024)) MiB are free" >&2
+            exit 1
+          fi
+          # Files can disappear during the copy
+          if ! errors=$(cp --archive --one-file-system "$MOUNT/." "$tmp/" 2>&1); then
+            errors=$(grep -v ': No such file or directory$' <<< "$errors" || true)
+            [ -z "$errors" ] || { echo "$errors" >&2; exit 1; }
+          fi
+        fi
+        [ -z "$OWNER" ] || chown "$OWNER" "$tmp"
+        [ -z "$GROUP" ] || chgrp "$GROUP" "$tmp"
+        [ -z "$MODE" ] || chmod "$MODE" "$tmp"
+        sync --file-system "$tmp"
+      args:
+        executable: /bin/bash
+      environment:
+        DEV: "{{ item.dev }}"
+        MOUNT: "{{ item.mntp }}"
+        FS: "{{ item.fs }}"
+        OPTS: "{{ item.opts }}"
+        STATE: "{{ item.state }}"
+        OWNER: "{{ item.owner }}"
+        GROUP: "{{ item.group }}"
+        MODE: "{{ item.mode }}"
+      become: true
+      changed_when: true
+      loop: "{{ __lvm_migrations }}"
+      loop_control:
+        label: "{{ item.mntp }}"
+
+    - name: Migrate | mount the volumes at the next start
+      ansible.posix.mount:
+        path: "{{ item.mntp }}"
+        src: "{{ item.dev }}"
+        fstype: "{{ item.fs }}"
+        opts: "{{ item.opts }}"
+        state: present
+      become: true
+      loop: "{{ __lvm_migrations }}"
+      loop_control:
+        label: "{{ item.mntp }}"
+
+    - name: Migrate | restart, or give up
+      block:
+        - name: Migrate | read the identifier of this start
+          ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+          register: __lvm_boot
+          changed_when: false
+
+        - name: Migrate | restart
+          ansible.builtin.reboot:
+          become: true
+      rescue:
+        - name: Migrate | check if the host has restarted
+          ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+          register: __lvm_boot_after
+          changed_when: false
+
+        # Without this, a restart in a month would bring back the files of today
+        - name: Migrate | do not mount the volumes at the next start
+          ansible.posix.mount:
+            path: "{{ item.mntp }}"
+            state: absent_from_fstab
+          become: true
+          loop: "{{ __lvm_migrations }}"
+          loop_control:
+            label: "{{ item.mntp }}"
+          when: __lvm_boot.stdout == __lvm_boot_after.stdout
+
+        - name: Migrate | the restart has failed
+          ansible.builtin.fail:
+            msg: "The host has not restarted correctly. When it has not restarted at all, the directories are still in use and nothing is moved"
+
+    - name: Migrate | check that the volumes are mounted
+      ansible.builtin.shell: |
+        set -euo pipefail
+        source=$(findmnt --noheadings --raw --output SOURCE --mountpoint "$MOUNT" | tail -n 1)
+        if [ "$(readlink -f "$source")" != "$(readlink -f "$DEV")" ]; then
+          echo "$MOUNT is not mounted from $DEV" >&2
+          exit 1
+        fi
+        lvchange --deltag ansible_migration "$DEV"
+        [ ! -d "$MOUNT/lost+found" ] || restorecon "$MOUNT/lost+found" 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      environment:
+        DEV: "{{ item.dev }}"
+        MOUNT: "{{ item.mntp }}"
+      become: true
+      changed_when: false
+      loop: "{{ __lvm_migrations }}"
+      loop_control:
+        label: "{{ item.mntp }}"

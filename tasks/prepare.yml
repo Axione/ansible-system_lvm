@@ -1,0 +1,162 @@
+---
+- name: Prepare | check the groups
+  ansible.builtin.assert:
+    that: lvm_groups | selectattr('disks', 'defined') | selectattr('disks', 'equalto', 'auto') | length <= 1
+    fail_msg: "Only one group can have disks: auto, the others would take the same disks"
+    quiet: true
+
+- name: Prepare | install growpart
+  ansible.builtin.package:
+    name: "{{ 'cloud-guest-utils' if ansible_facts.os_family == 'Debian' else 'cloud-utils-growpart' }}"
+    state: present
+  become: true
+  register: __pkg_result
+  retries: 12
+  delay: 10
+  until: __pkg_result is success
+  when: lvm_grow_partitions | bool
+
+# The disks of the group when it exists, otherwise the only empty one: no partition, no signature, nothing at both ends, and not in another
+# group
+- name: Prepare | find the disks of the group in automatic mode
+  ansible.builtin.shell: |
+    set -euo pipefail
+    known=$(pvs --noheadings --options pv_name --select "vg_name=$VG" | awk '{print $1}')
+    if [ -n "$known" ]; then
+      echo "$known"
+      exit
+    fi
+    # No child, no signature, zeros at the beginning and at the end
+    empty() {
+      [ "$(lsblk --noheadings --raw --output NAME "$1" | wc -l)" = 1 ] || return 1
+      [ -z "$(wipefs --no-act "$1")" ] || return 1
+      [ "$(dd if="$1" bs=1M count=1 2>/dev/null | tr -d '\0' | wc -c)" = 0 ] || return 1
+      [ "$(dd if="$1" bs=1M skip=$(($2 / 1048576 - 1)) count=1 2>/dev/null | tr -d '\0' | wc -c)" = 0 ]
+    }
+    others=" "
+    for disk in $OTHERS; do others="$others$(readlink -f "$disk") "; done
+    found=""
+    while read -r disk type read_only size; do
+      [ "$type" = disk ] && [ "$read_only" = 0 ] && [ "$size" -ge 1048576 ] || continue
+      [[ ! "$disk" =~ /(fd|zram|ram|nbd|rbd|drbd|zd)[0-9] ]] && [[ "$others" != *" $disk "* ]] || continue
+      ! empty "$disk" "$size" || found="$found $disk"
+    done < <(lsblk --nodeps --noheadings --paths --bytes --raw --output NAME,TYPE,RO,SIZE)
+    if [ "$(wc -w <<< "$found")" -gt 1 ]; then
+      echo "Several disks are empty ($found ): name the ones of $VG in 'disks'" >&2
+      exit 1
+    fi
+    [ -z "$found" ] || echo $found
+  args:
+    executable: /bin/bash
+  environment:
+    VG: "{{ item.vgname }}"
+    OTHERS: "{{ lvm_groups | map(attribute='disks', default=[]) | reject('equalto', 'auto') | flatten | join(' ') }}"
+  become: true
+  register: __lvm_found
+  changed_when: false
+  check_mode: false
+  loop: "{{ lvm_groups }}"
+  loop_control:
+    label: "{{ item.vgname }}"
+  when: item.disks | default([]) == 'auto'
+
+- name: Prepare | groups without any disk
+  ansible.builtin.debug:
+    msg: "{{ item.item.vgname }}: no empty disk, this group is not created"
+  loop: "{{ __lvm_found.results }}"
+  loop_control:
+    label: "{{ item.item.vgname }}"
+  when:
+    - item.stdout_lines is defined
+    - item.stdout_lines | length == 0
+
+- name: Prepare | reset the results of a previous use of the role
+  ansible.builtin.set_fact:
+    __lvm_groups: []
+    __lvm_migrations: []
+
+- name: Prepare | list the groups with their disks
+  ansible.builtin.set_fact:
+    __lvm_groups: >-
+      {{ __lvm_groups + [item.item
+         | combine({'disks': item.stdout_lines | default(item.item.disks | default([]))})
+         | combine({'create': item.item.create | bool} if item.item.create is defined else {})] }}
+  loop: "{{ __lvm_found.results }}"
+  loop_control:
+    label: "{{ item.item.vgname }}"
+  when: item.stdout_lines is not defined or item.stdout_lines | length > 0
+
+- name: Prepare | find the volumes to extend
+  ansible.builtin.shell: |
+    set -euo pipefail
+    source=$(findmnt --noheadings --raw --output SOURCE --mountpoint "$MOUNT") || exit 0
+    vg=$(lvs --noheadings --options vg_name "$source" 2>/dev/null | awk '{print $1}') || exit 0
+    pvs --noheadings --options pv_name --select "vg_name=$vg" | awk '{print $1}'
+  args:
+    executable: /bin/bash
+  environment:
+    MOUNT: "{{ item }}"
+  become: true
+  register: __lvm_extend
+  changed_when: false
+  check_mode: false
+  loop: "{{ lvm_extend_mounts }}"
+
+- name: Prepare | mount points which are not on LVM
+  ansible.builtin.debug:
+    msg: "{{ item.item }} is not mounted from a LVM volume: it is not extended"
+  loop: "{{ __lvm_extend.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stdout_lines | length == 0
+
+# BIOS, EFI, GPT or MBR: the number of the partition is found from its name. A partition only grows into the free space which follows it
+- name: Prepare | use the new size of the disks
+  ansible.builtin.shell: |
+    set -euo pipefail
+    name=$(basename "$(readlink -f "$PV")")
+    [ -e "/sys/class/block/$name" ] || exit 0
+    number=""
+    disk=$name
+    if [ -e "/sys/class/block/$name/partition" ]; then
+      number=$(cat "/sys/class/block/$name/partition")
+      disk=$(basename "$(dirname "$(readlink -f "/sys/class/block/$name")")")
+    fi
+
+    # NVMe and virtio disks have no such file: their size is always up to date
+    [ ! -e "/sys/class/block/$disk/device/rescan" ] || echo 1 > "/sys/class/block/$disk/device/rescan"
+
+    grow() {
+      out=$(growpart "/dev/$disk" "$1" 2>&1) || true
+      case "$out" in
+        *NOCHANGE:*) ;;
+        *CHANGED:*) echo "$out" ;;
+        *) echo "$out" >&2; exit 1 ;;
+      esac
+    }
+    if [ -n "$number" ] && [ "$GROW" = yes ]; then
+      # A logical partition is inside the extended one, which must grow first
+      if [ "$number" -ge 5 ]; then
+        extended=$(lsblk --noheadings --raw --output NAME,PARTTYPE "/dev/$disk" | awk '$2 ~ /^0x(5|f|85)$/ {print $1}')
+        [ -z "$extended" ] || grow "$(cat "/sys/class/block/$extended/partition")"
+      fi
+      grow "$number"
+      udevadm settle
+    fi
+
+    size() { pvs --noheadings --nosuffix --units b --options pv_size "$PV" 2>/dev/null; }
+    if before=$(size); then
+      pvresize --quiet "$PV" >/dev/null
+      [ "$before" = "$(size)" ] || echo "CHANGED: size of $PV"
+    fi
+  args:
+    executable: /bin/bash
+  environment:
+    PV: "{{ item }}"
+    GROW: "{{ 'yes' if lvm_grow_partitions | bool else 'no' }}"
+  become: true
+  register: __lvm_resize
+  changed_when: "'CHANGED:' in __lvm_resize.stdout"
+  loop: >-
+    {{ (__lvm_groups | selectattr('create', 'defined') | selectattr('create') | map(attribute='disks') | flatten
+        + __lvm_extend.results | default([]) | map(attribute='stdout_lines') | flatten) | unique }}

@@ -1,40 +1,21 @@
 ---
-# unable to resize xfs: looks like we've to reference the mountpoint instead of the device
-- name: Create_fs | check already converted
-  # at least xfs is executed twice if the partition has changed in the meantime
-  # then it tries to recreate the fs on the mounted fs which indeed fails...
-  ansible.builtin.shell: "xfs_info {{ lv.mntp }} | grep -c 'ftype=1'"
+# Stops when the volume is neither empty nor readable (two filesystems, a partition table): it would be formatted
+- name: Create_fs | check what the volume contains
+  ansible.builtin.shell: |
+    [ -b "$DEV" ] || { echo absent; exit; }
+    type=$(blkid -p -s TYPE -o value "$DEV")
+    [ -n "$type" ] || signatures=$(wipefs --no-act "$DEV") || exit 1
+    if [ -z "$type" ] && [ -n "$signatures" ]; then
+      echo "$DEV is not empty, and its content is not known:" "$signatures" >&2
+      exit 1
+    fi
+    echo "$type"
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
   become: true
-  register: mountedxfs
-  ignore_errors: true
+  register: __lvm_content
   changed_when: false
-  when:
-    - lv is defined and lv != 'None'
-    - lv.filesystem is defined
-    - lv.filesystem == "xfs"
-    - lv.create is defined
-    - lv.create|bool
-
-- name: Create_fs | unmounting filesystem(s)
-  ansible.posix.mount:
-    path: "{{ lv.mntp }}"
-    src: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
-    fstype: "{{ lv.filesystem | default(omit) }}"
-    state: absent
-  become: true
-  when:
-    - lv is defined
-    - lv != 'None'
-    - lv.create is defined
-    - not lv.create|bool
-    - lv.filesystem != "swap"
-
-- name: Create_fs | creating new filesystem on new LVM logical volume(s)
-  community.general.filesystem:
-    fstype: "{{ lv.filesystem }}"
-    dev: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
-    resizefs: true
-  become: true
+  check_mode: false
   when:
     - vg.create is defined
     - vg.create|bool
@@ -42,10 +23,93 @@
     - lv != 'None'
     - lv.create is defined
     - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem != 'None'
-    - lv.filesystem != 'swap'
-    - lv.filesystem != 'xfs'
+
+# A volume made by the installation of the system keeps its filesystem: it is never formatted again. Empty: nothing to format, or
+# the volume does not exist yet in check mode
+- name: Create_fs | choose the filesystem
+  ansible.builtin.set_fact:
+    __lvm_fs: >-
+      {{ '' if __lvm_content is skipped or __lvm_content.stdout == 'absent' or lv.filesystem | default('None', true) == 'None'
+         else lv.filesystem if __lvm_content.stdout in ['', 'swap'] or lv.filesystem == 'swap'
+         else __lvm_content.stdout | replace('LVM2_member', 'lvm') }}
+
+- name: Create_fs | the filesystem is not the expected one
+  ansible.builtin.debug:
+    msg: "/dev/{{ vg.vgname }}/{{ lv.lvname }} already contains {{ __lvm_fs }} and not {{ lv.filesystem }}: it is kept"
+  when:
+    - __lvm_fs != ''
+    - __lvm_fs != lv.filesystem
+
+# Another volume may have taken its place
+- name: Create_fs | check where the volume to remove is mounted
+  ansible.builtin.shell: |
+    set -euo pipefail
+    # The volume may already be removed: only its names are left in fstab
+    device=none
+    [ ! -b "$DEV" ] || device=$(readlink -f "$DEV")
+    { findmnt --noheadings --raw --output SOURCE --mountpoint "$MOUNT" || true
+      findmnt --fstab --evaluate --noheadings --raw --output SOURCE --mountpoint "$MOUNT" || true
+    } | while read -r source; do
+      case "$source" in
+        "") ;;
+        "$DEV" | "$MAPPER") echo mounted ;;
+        *) [ "$(readlink -f "$source")" != "$device" ] || echo mounted ;;
+      esac
+    done
+  args:
+    executable: /bin/bash
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+    MAPPER: "/dev/mapper/{{ vg.vgname | replace('-', '--') }}-{{ lv.lvname | replace('-', '--') }}"
+    MOUNT: "{{ lv.mntp }}"
+  become: true
+  register: __lvm_to_unmount
+  changed_when: false
+  check_mode: false
+  when:
+    - lv is defined
+    - lv != 'None'
+    - lv.create is defined
+    - not lv.create|bool
+    - lv.filesystem | default('') != "swap"
+    - lv.mntp | default('', true) | length > 0
+
+# The directory is kept: it may contain the files which were there before the volume
+- name: Create_fs | unmounting filesystem(s)
+  ansible.posix.mount:
+    path: "{{ lv.mntp }}"
+    state: "{{ item }}"
+  loop: [unmounted, absent_from_fstab]
+  become: true
+  when:
+    - __lvm_to_unmount is not skipped
+    - "'mounted' in __lvm_to_unmount.stdout"
+
+# resize2fs asks for it, unlike the resize of a mounted filesystem
+- name: Create_fs | check an unmounted ext filesystem before its extension
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ! findmnt --source "$DEV" >/dev/null || exit 0
+    size=$(LC_ALL=C dumpe2fs -h "$DEV" 2>/dev/null | awk '/^Block count:/ {blocks = $3} /^Block size:/ {print blocks * $3}')
+    [ "$size" -lt "$(blockdev --getsize64 "$DEV")" ] || exit 0
+    e2fsck -f -p "$DEV" || [ $? = 1 ]
+  args:
+    executable: /bin/bash
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+  become: true
+  changed_when: false
+  when:
+    - __lvm_fs is match('ext[234]$')
+    - __lvm_content.stdout == __lvm_fs
+
+- name: Create_fs | creating new filesystem on new LVM logical volume(s)
+  community.general.filesystem:
+    fstype: "{{ __lvm_fs }}"
+    dev: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+    resizefs: true
+  become: true
+  when: __lvm_fs not in ['', 'swap', 'xfs']
 
 # Formats only a new or resized volume. The UUID is kept: /etc/fstab may use it
 - name: Create_fs | creating or resizing the swap
@@ -73,15 +137,7 @@
   become: true
   register: __lvm_swap
   changed_when: "'done' in __lvm_swap.stdout"
-  when:
-    - vg.create is defined
-    - vg.create|bool
-    - lv is defined
-    - lv != 'None'
-    - lv.create is defined
-    - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem == "swap"
+  when: __lvm_fs == 'swap'
 
 - name: Create_fs | check if the swap is in fstab
   ansible.builtin.shell: |
@@ -93,6 +149,7 @@
   become: true
   register: __lvm_swap_fstab
   changed_when: false
+  check_mode: false
   when: __lvm_swap is not skipped
 
 - name: Create_fs | enable the swap at boot
@@ -109,51 +166,130 @@
 
 - name: Create_fs | creating new xfs filesystem on new LVM logical volume(s)
   community.general.filesystem:
-    fstype: "{{ lv.filesystem }}"
+    fstype: xfs
     dev: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
   become: true
   when:
-    - mountedxfs is failed
-    - vg.create is defined
-    - vg.create|bool
-    - lv is defined
-    - lv != 'None'
-    - lv.create is defined
-    - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem == 'xfs'
+    - __lvm_fs == 'xfs'
+    - __lvm_content.stdout == ''
+
+# present: mounted from the volume, with its line in fstab. The one written by the installation of the system is kept, unless options
+# are given. tmpfs or used: the mount point is in use, see migrate.yml. free: the volume can be mounted
+- name: Create_fs | check the mount point
+  ansible.builtin.shell: |
+    set -euo pipefail
+    device=$(readlink -f "$DEV")
+    source="" type="" line="" line_type=""
+    # The type first: the source is empty when the UUID of the line does not exist any more
+    mounted_from() { findmnt "$@" --noheadings --raw --output FSTYPE,SOURCE --mountpoint "$MOUNT" | tail -n 1; }
+    read -r type source < <(mounted_from) || true
+    read -r line_type line < <(mounted_from --fstab --evaluate) || true
+
+    # A line whose device does not exist any more, or a tmpfs, can be replaced
+    other=""
+    [ -z "$source" ] || [ "$type" = tmpfs ] || [ "$type" = autofs ] || [ "$(readlink -f "$source")" = "$device" ] || other=$source
+    if [ -z "$other" ] && [ -n "$line" ] && [ "$line_type" != tmpfs ] && [ "$(readlink -f "$line")" != "$device" ]; then
+      case "$line" in
+        /dev/*) [ ! -b "$line" ] || other=$line ;;
+        *=*) ;;
+        *) other=$line ;;
+      esac
+    fi
+    if [ -n "$other" ]; then
+      echo "$MOUNT already belongs to $other: unmount it and remove it from fstab before using $DEV" >&2
+      exit 1
+    fi
+
+    if [ "$type" = tmpfs ]; then
+      echo tmpfs
+    elif [ -n "$source" ] && [ -n "$line" ] && [ "$(readlink -f "$line")" = "$device" ]; then
+      echo present
+      ! lvs --noheadings --options lv_tags "$DEV" | tr ', ' '\n\n' | grep -qx ansible_migration || echo moved
+    elif [ -z "$source" ] && [ "$MIGRATE" = yes ] && [ -d "$MOUNT" ] && [ -n "$(ls -A "$MOUNT")" ]; then
+      echo used
+    else
+      echo free
+    fi
+  args:
+    executable: /bin/bash
+  environment:
+    DEV: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+    MOUNT: "{{ lv.mntp }}"
+    MIGRATE: "{{ 'yes' if lv.migrate | default(false) | bool else 'no' }}"
+  become: true
+  register: __lvm_mount
+  changed_when: false
+  check_mode: false
+  when:
+    - __lvm_fs not in ['', 'swap', 'lvm']
+    - lv.mount | default(false) | bool
+
+- name: Create_fs | the host has restarted since the content was moved
+  ansible.builtin.command: "lvchange --deltag ansible_migration /dev/{{ vg.vgname }}/{{ lv.lvname }}"
+  become: true
+  changed_when: true
+  when: "'moved' in __lvm_mount.stdout_lines | default([])"
+
+- name: Create_fs | the volume replaces a mount point in use
+  ansible.builtin.set_fact:
+    __lvm_migrations: "{{ __lvm_migrations + [__lvm_migration] }}"
+  vars:
+    __lvm_migration:
+      dev: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
+      mntp: "{{ lv.mntp }}"
+      state: "{{ __lvm_mount.stdout }}"
+      fs: "{{ __lvm_fs }}"
+      opts: "{{ lv.mopts | default('defaults', true) }}"
+      owner: "{{ lv.owner | default('') }}"
+      group: "{{ lv.group | default('') }}"
+      mode: "{{ lv.mode | default('1777' if lv.mntp in ['/tmp', '/var/tmp'] else '') }}"
+  when: __lvm_mount.stdout | default('') in ['tmpfs', 'used']
 
 - name: Create_fs | mounting new filesystem(s)
   ansible.posix.mount:
     path: "{{ lv.mntp }}"
     src: "/dev/{{ vg.vgname }}/{{ lv.lvname }}"
-    fstype: "{{ lv.filesystem }}"
+    fstype: "{{ __lvm_fs }}"
     state: mounted
     opts: "{{ lv.mopts | default('defaults', true) }}"
   become: true
-  when:
-    - vg.create is defined
-    - vg.create|bool
-    - lv is defined
-    - lv != 'None'
-    - lv.create is defined
-    - lv.create|bool
-    - lv.mount is defined
-    - lv.mount|bool
+  when: >-
+    __lvm_mount.stdout | default('') == 'free'
+    or ('present' in __lvm_mount.stdout_lines | default([]) and lv.mopts | default('', true) | length > 0)
 
-- name: Create_fs | resizing xfs filesystem on new LVM logical volume(s)
-  ansible.builtin.command: "xfs_growfs {{ lv.mntp }}"
+- name: Create_fs | check the SELinux context of the mount point
+  ansible.builtin.command: "stat --format=%C {{ lv.mntp | quote }}"
   become: true
+  register: __lvm_context
   changed_when: false
+  failed_when: false
+  check_mode: false
+  when: __lvm_mount.stdout_lines | default([]) | intersect(['free', 'present']) | length > 0
+
+# The root of a new filesystem has no SELinux context
+- name: Create_fs | set the rights of the mount point
+  ansible.builtin.file:
+    path: "{{ lv.mntp }}"
+    state: directory
+    owner: "{{ lv.owner | default(omit) }}"
+    group: "{{ lv.group | default(omit) }}"
+    mode: "{{ lv.mode | default('1777' if lv.mntp in ['/tmp', '/var/tmp'] else omit) }}"
+    seuser: "{{ '_default' if 'unlabeled_t' in __lvm_context.stdout else omit }}"
+    serole: "{{ '_default' if 'unlabeled_t' in __lvm_context.stdout else omit }}"
+    setype: "{{ '_default' if 'unlabeled_t' in __lvm_context.stdout else omit }}"
+  become: true
   when:
-    - vg.create is defined
-    - vg.create|bool
-    - lv is defined
-    - lv != 'None'
-    - lv.create is defined
-    - lv.create|bool
-    - lv.filesystem is defined
-    - lv.filesystem == 'xfs'
-    # xfs can only be resized when it is mounted
-    - lv.mount | default(false) | bool
-    - lvchanged.changed
+    - __lvm_context is not skipped
+    - >-
+      'unlabeled_t' in __lvm_context.stdout or lv.owner is defined or lv.group is defined or lv.mode is defined
+      or lv.mntp in ['/tmp', '/var/tmp']
+
+# xfs can only be resized when it is mounted
+- name: Create_fs | resizing xfs filesystem on new LVM logical volume(s)
+  ansible.builtin.command: "xfs_growfs {{ lv.mntp | quote }}"
+  become: true
+  register: __lvm_xfs
+  changed_when: "'data blocks changed' in __lvm_xfs.stdout"
+  when:
+    - __lvm_fs == 'xfs'
+    - __lvm_mount.stdout_lines | default([]) | intersect(['free', 'present']) | length > 0

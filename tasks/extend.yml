@@ -1,0 +1,17 @@
+---
+- name: Extend | use the free space of the group
+  ansible.builtin.shell: |
+    set -euo pipefail
+    source=$(findmnt --noheadings --raw --output SOURCE --mountpoint "$MOUNT")
+    read -r free type < <(lvs --noheadings --options vg_free_count,segtype "$source" | tail -n 1)
+    # A thin volume does not use the space of the group
+    [ "$free" -gt 0 ] && [[ "$type" =~ ^(linear|striped)$ ]] || exit 0
+    lvextend --resizefs --extents +100%FREE "$source"
+    echo done
+  args:
+    executable: /bin/bash
+  environment:
+    MOUNT: "{{ mountpoint }}"
+  become: true
+  register: __lvm_extended
+  changed_when: "'done' in __lvm_extended.stdout"

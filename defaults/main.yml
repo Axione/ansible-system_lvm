@@ -2,6 +2,8 @@
 # defaults file for ansible-manage-lvm
 lvm_groups: []
 # - vgname: ubuntu-vg
+#   # Disks or partitions of the VG. "disks: auto" takes the ones of the VG when it exists, otherwise the empty disk of the host
+#   # (without partition nor data). Without any empty disk, the group is skipped. With several ones, the role stops: name them
 #   disks:
 #     - /dev/sda5
 #     - /dev/sdc
@@ -19,14 +21,21 @@ lvm_groups: []
 #       # Defines if lvol should exist or be removed
 #       # true or false
 #       create: true
-#       # Defines filesystem to format lvol as
+#       # Defines filesystem to format lvol as. A volume which already has another one keeps it: it is never formatted again
 #       filesystem: swap
 #       # Defines if filesystem should be mounted
 #       mount: false
 #       # Defines mountpoint for lvol
 #       mntp: []
 #       # Defines additional mount options (e.g. noatime, noexec, etc)
+#       # Without options, the line written in fstab by the installation of the system is kept
 #       mopts: ''
+#       # The volume replaces a directory which already has a content (/var, /home, /opt...): see lvm_migrate_reboot
+#       migrate: false
+#       # Defines the rights of the mount point (default for /tmp and /var/tmp: 1777)
+#       owner: root
+#       group: root
+#       mode: '0755'
 #     - lvname: root
 #       size: 40g
 #       create: true
@@ -61,6 +70,18 @@ lvm_groups: []
 # Defines if LVM will be managed by role
 # default is false to ensure nothing is changed by accident.
 manage_lvm: false
+
+# Mount points to extend with all the free space of their VG, after the volumes of lvm_groups. The VG, the volume and the disks are
+# found from the mount point, whatever their names. Skipped when it is not on LVM. Example: ["/"]
+lvm_extend_mounts: []
+
+# Extends the partitions which hold a physical volume, when their disk has been extended (BIOS or EFI, GPT or MBR)
+lvm_grow_partitions: false
+
+# Moves the directories of the volumes with "migrate: true": copies them, then restarts the host at once to mount the volumes. What is
+# written between the copy and the restart is lost: do it when the host is created, or stop the applications first. The first content
+# stays under the mount point. With false, the volumes are created but not mounted
+lvm_migrate_reboot: false
 
 ###     nvme to scsi device name map binary helper
 ebsnvme_binary_helper_ver: '0.1.3'

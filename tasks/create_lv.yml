@@ -21,6 +21,8 @@
     - lv != 'None'
     - lv.create is defined
     - lv.create|bool
+    # In check mode, a new group does not exist
+    - not (ansible_check_mode and __lvm_vg is changed)
 
 - name: Create_lv | debug changed attribute
   ansible.builtin.debug:

@@ -7,32 +7,6 @@
     - ansible_facts.distribution_release not in ('bookworm', 'sid')
     - ansible_facts.distribution_major_version is version(10, '<=')
 
-# manage_lvm: false must change nothing on the disks
-- name: Detect the new size of the disks
-  when: manage_lvm|bool
-  block:
-    # Only the disks declared in lvm_groups. A partition or an NVMe disk has no "rescan" file: it is skipped
-    - name: Check which disks can be rescanned
-      ansible.builtin.stat:
-        path: "/sys/class/block/{{ item | basename }}/device/rescan"
-      register: __lvm_disks
-      loop: "{{ lvm_groups | map(attribute='disks', default=[]) | flatten | unique }}"
-
-    - name: Rescan the size of the disks
-      ansible.builtin.shell: "echo '1' > /sys/class/block/{{ item.item | basename }}/device/rescan"
-      become: true
-      changed_when: false
-      loop: "{{ __lvm_disks.results | selectattr('stat.exists') }}"
-      loop_control:
-        label: "{{ item.item }}"
-
-    - name: Resize of physical volumes
-      ansible.builtin.command: "pvresize {{ item }}"
-      become: true
-      changed_when: false
-      failed_when: false
-      loop: "{{ lvm_groups | map(attribute='disks', default=[]) | flatten | unique }}"
-
 - name: Debian tasks
   ansible.builtin.include_tasks: debian.yml
   when: ansible_facts.os_family == "Debian"
@@ -41,8 +15,23 @@
   ansible.builtin.include_tasks: centos.yml
   when: ansible_facts.os_family == "RedHat"
 
+# manage_lvm: false must change nothing on the disks
 - name: Manage tasks
-  ansible.builtin.include_tasks: manage_lvm.yml
-  when:
-    - lvm_groups is defined
-    - manage_lvm|bool
+  when: manage_lvm | bool
+  block:
+    - name: Prepare the disks
+      ansible.builtin.include_tasks: prepare.yml
+
+    - name: Manage the groups
+      ansible.builtin.include_tasks: manage_lvm.yml
+
+    # Last: a volume is extended with the space that the groups have left
+    - name: Extend the volumes
+      ansible.builtin.include_tasks: extend.yml
+      loop: "{{ __lvm_extend.results | selectattr('stdout_lines') | map(attribute='item') }}"
+      loop_control:
+        loop_var: mountpoint
+
+    - name: Move the directories in use to their volumes
+      ansible.builtin.include_tasks: migrate.yml
+      when: __lvm_migrations | length > 0
